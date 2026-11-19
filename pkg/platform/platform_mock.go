@@ -55,6 +55,13 @@ type MockPlatform struct {
 	ListJobsResp                   []*Job
 	ListJobsErr                    error
 	CreateReportErr                error
+
+	GetWorkflowRunResp *WorkflowRun
+	GetWorkflowRunErr  error
+	// ListWorkflowRunsFunc, if set, is called to produce the response for
+	// ListWorkflowRuns. It allows tests to vary the response between calls.
+	ListWorkflowRunsFunc func(call int, workflowID int64, status string) ([]*WorkflowRun, error)
+	listWorkflowRunsCall int
 }
 
 func (m *MockPlatform) AssignReviewers(ctx context.Context, input *AssignReviewersInput) (*AssignReviewersResult, error) {
@@ -284,6 +291,38 @@ func (m *MockPlatform) ListJobs(ctx context.Context, runID int64) ([]*Job, error
 		return nil, m.ListJobsErr
 	}
 	return m.ListJobsResp, nil
+}
+
+// GetWorkflowRun mock implementation.
+func (m *MockPlatform) GetWorkflowRun(ctx context.Context, runID int64) (*WorkflowRun, error) {
+	m.reqMu.Lock()
+	defer m.reqMu.Unlock()
+	m.Reqs = append(m.Reqs, &Request{
+		Name:   "GetWorkflowRun",
+		Params: []any{runID},
+	})
+
+	if m.GetWorkflowRunErr != nil {
+		return nil, m.GetWorkflowRunErr
+	}
+	return m.GetWorkflowRunResp, nil
+}
+
+// ListWorkflowRuns mock implementation.
+func (m *MockPlatform) ListWorkflowRuns(ctx context.Context, workflowID int64, status string) ([]*WorkflowRun, error) {
+	m.reqMu.Lock()
+	defer m.reqMu.Unlock()
+	m.Reqs = append(m.Reqs, &Request{
+		Name:   "ListWorkflowRuns",
+		Params: []any{workflowID, status},
+	})
+
+	call := m.listWorkflowRunsCall
+	m.listWorkflowRunsCall++
+	if m.ListWorkflowRunsFunc == nil {
+		return nil, nil
+	}
+	return m.ListWorkflowRunsFunc(call, workflowID, status)
 }
 
 // CreateReport mock implementation.

@@ -14,6 +14,7 @@ Supported commands:
 | workflows                   | [plan-status-comment](#workflows-plan-status-comment)           | `pull-requests: write`                                            | Add Guardian plan comment to a pull request                   |
 |                             | [remove-guardian-comments](#workflows-remove-guardian-comments) | `contents: read`<br> `pull-requests: write`                       | Remove previous Guardian comments from a pull request         |
 |                             | [report](#workflows-report)                                     | `actions: read`<br> `pull-requests: write`                        | Aggregate Guardian plan/apply status into a single PR comment |
+|                             | [wait-for-prior-runs](#workflows-wait-for-prior-runs)           | `actions: read`                                                   | Wait for earlier runs of the current workflow to complete     |
 | policy                      | fetch-data                                                      | See [Policy fetch-data command](#policy-fetch-data)               | Fetch data used for policy evaluation   |
 |                             | enforce                                                         | See [Policy enforce command](#policy-fetch-data)                  | Enforce a set of Guardian policies      |
 
@@ -594,6 +595,37 @@ Also supports [Platform Options](#platform-options), [GitHub Options](#github-op
 * **-type="plan"** - The type of the report, either "plan" or "apply".
 * **-entrypoints='["terraform/project1"]'** - The list of directory entrypoints as a JSON array string, or a path to a file containing the JSON array.
 * **-artifacts-dir="./artifacts"** - The local path where plan summary artifacts (`plan-summary.json`) are downloaded. Required when `-type="plan"`. The command fails if any `tfplan.json` or `tfplan.binary` file is found in this directory.
+
+## Workflows wait-for-prior-runs
+
+Wait until every earlier run of the current GitHub Actions workflow that has
+not completed yet (`in_progress`, `queued`, `waiting`, `pending` or
+`requested`) finishes. Runs are ordered by the time their current attempt
+started, so a re-run waits for the runs that were already active when it was
+started.
+
+The `guardian-apply.yml` workflow uses this as its first job instead of a
+static `concurrency` group. A concurrency group holds at most one pending run
+and cancels it when another run is queued, which skips the apply for the
+cancelled commit. Waiting with this command keeps applies running one at a
+time and in order, without dropping any.
+
+Usage: guardian workflows wait-for-prior-runs [options]
+
+### Prerequisites
+
+* Required GitHub [permissions](#guardian-cli).
+* Must run in GitHub Actions (uses `GITHUB_RUN_ID`).
+
+### Options
+
+Also supports [Platform Options](#platform-options), [GitHub Options](#github-options) and [Retry Options](#retry-options).
+
+* **-poll-interval="30s"** - How often to check whether earlier runs have
+  completed. The default value is "30s".
+* **-timeout="5h"** - The maximum time to wait for earlier runs. The command
+  fails when the timeout is reached. The default value is "0", which waits
+  until the job times out.
 
 ## Policy fetch-data
 

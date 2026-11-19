@@ -401,6 +401,16 @@ func (g *GitLab) ListJobs(ctx context.Context, runID int64) ([]*Job, error) {
 	return nil, nil
 }
 
+// GetWorkflowRun is a no-op because GitLab platform support is currently not implemented.
+func (g *GitLab) GetWorkflowRun(ctx context.Context, runID int64) (*WorkflowRun, error) {
+	return nil, nil
+}
+
+// ListWorkflowRuns is a no-op because GitLab platform support is currently not implemented.
+func (g *GitLab) ListWorkflowRuns(ctx context.Context, workflowID int64, status string) ([]*WorkflowRun, error) {
+	return nil, nil
+}
+
 // CreateReport posts a comment/note on an issue or change request.
 func (g *GitLab) CreateReport(ctx context.Context, changeRequestID int, body string) error {
 	if err := validateGitLabReporterInputs(g.cfg); err != nil {

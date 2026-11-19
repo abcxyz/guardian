@@ -66,6 +66,9 @@ var rootCmd = func() cli.Command {
 						"report": func() cli.Command {
 							return &workflows.ReportCommand{}
 						},
+						"wait-for-prior-runs": func() cli.Command {
+							return &workflows.WaitForPriorRunsCommand{}
+						},
 					},
 				}
 			},

@@ -22,9 +22,12 @@ on:
     branches:
       - 'main'
 
-# only one apply should run at a time
-concurrency:
-  group: '${{ github.workflow }}'
+# Only one apply should run at a time, in the order the commits were pushed.
+#
+# Do not use a static concurrency group for this. GitHub keeps only one pending
+# run per concurrency group and cancels it when another run is queued, which
+# skips the apply for the cancelled commit. Instead, the wait job makes each
+# run wait for all earlier guardian_apply runs to complete.
 
 env:
   GUARDIAN_VERSION: 'REPLACE_GUARDIAN_VERSION_TAG'
@@ -38,7 +41,33 @@ env:
   GUARDIAN_REPORT_THRESHOLD: 'REPLACE_GUARDIAN_REPORT_THRESHOLD'
 
 jobs:
+  wait:
+    runs-on: 'ubuntu-latest'
+
+    permissions:
+      actions: 'read'
+
+    steps:
+      - name: 'Setup Guardian'
+        uses: 'abcxyz/actions/.github/actions/setup-binary@d2e5bc11cbfe2831e7e3a237cb9a3203b3d3ec64' # ratchet:abcxyz/actions/.github/actions/setup-binary@main
+        with:
+          download_url: 'https://github.com/abcxyz/guardian/releases/download/v${{ env.GUARDIAN_VERSION }}/guardian_${{ env.GUARDIAN_VERSION }}_linux_amd64.tar.gz'
+          install_path: '${{ runner.temp }}/.guardian'
+          binary_subpath: 'guardian'
+          cache_key: '${{ runner.os }}_${{ runner.arch }}_guardian_${{ env.GUARDIAN_VERSION }}'
+          add_to_path: true
+
+      - name: 'Wait for earlier runs'
+        shell: 'bash'
+        env:
+          # used to read workflow runs (access to only this repo)
+          GUARDIAN_GITHUB_TOKEN: '${{ github.token }}'
+        run: |-
+          guardian workflows wait-for-prior-runs
+
   init:
+    needs:
+      - 'wait'
     runs-on: 'ubuntu-latest'
 
     permissions:

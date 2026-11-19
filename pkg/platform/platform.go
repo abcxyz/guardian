@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v53/github"
 	gitlab "gitlab.com/gitlab-org/api/client-go"
@@ -122,6 +123,20 @@ type Job struct {
 	Conclusion string
 }
 
+// WorkflowRun is a single run of a CI/CD workflow/pipeline.
+type WorkflowRun struct {
+	ID         int64
+	WorkflowID int64
+	RunNumber  int
+	RunAttempt int
+	Status     string
+	URL        string
+	// StartedAt is the time the current attempt of the run was started. For a
+	// re-run, this is the time the re-run was requested, not the time the
+	// original run was created.
+	StartedAt time.Time
+}
+
 // Platform defines the minimum interface for a code review platform.
 type Platform interface {
 	// AssignReviewers assigns principals to review a change request.
@@ -164,6 +179,13 @@ type Platform interface {
 
 	// ListJobs lists all jobs running as part of a workflow/pipeline run.
 	ListJobs(ctx context.Context, runID int64) ([]*Job, error)
+
+	// GetWorkflowRun gets a single workflow/pipeline run.
+	GetWorkflowRun(ctx context.Context, runID int64) (*WorkflowRun, error)
+
+	// ListWorkflowRuns lists all runs of a workflow/pipeline that have the given
+	// status.
+	ListWorkflowRuns(ctx context.Context, workflowID int64, status string) ([]*WorkflowRun, error)
 
 	// CreateReport posts a comment/note on an issue or change request.
 	CreateReport(ctx context.Context, changeRequestID int, body string) error

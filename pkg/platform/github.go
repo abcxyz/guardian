@@ -797,6 +797,81 @@ func (g *GitHub) ListJobs(ctx context.Context, runID int64) ([]*Job, error) {
 	return jobs, nil
 }
 
+// GetWorkflowRun gets a single GHA workflow run.
+func (g *GitHub) GetWorkflowRun(ctx context.Context, runID int64) (*WorkflowRun, error) {
+	var run *WorkflowRun
+	if err := g.withRetries(ctx, func(ctx context.Context) error {
+		ghRun, resp, err := g.client.Actions.GetWorkflowRunByID(ctx, g.cfg.GitHubOwner, g.cfg.GitHubRepo, runID)
+		if err != nil {
+			return maybeRetryable(resp, fmt.Errorf("failed to get workflow run [%d]: %w", runID, err))
+		}
+		run = toWorkflowRun(ghRun)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return run, nil
+}
+
+// ListWorkflowRuns lists all runs of a GHA workflow that have the given status
+// with pagination.
+func (g *GitHub) ListWorkflowRuns(ctx context.Context, workflowID int64, status string) ([]*WorkflowRun, error) {
+	var runs []*WorkflowRun
+	listOpts := &github.ListWorkflowRunsOptions{
+		Status:              status,
+		ExcludePullRequests: true,
+		ListOptions: github.ListOptions{
+			PerPage: 100,
+		},
+	}
+
+	for {
+		var ghRuns *github.WorkflowRuns
+		var nextPage int
+		if err := g.withRetries(ctx, func(ctx context.Context) error {
+			var resp *github.Response
+			var err error
+			ghRuns, resp, err = g.client.Actions.ListWorkflowRunsByID(ctx, g.cfg.GitHubOwner, g.cfg.GitHubRepo, workflowID, listOpts)
+			if err != nil {
+				return maybeRetryable(resp, fmt.Errorf("failed to list runs for workflow [%d]: %w", workflowID, err))
+			}
+			nextPage = resp.NextPage
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+
+		for _, r := range ghRuns.WorkflowRuns {
+			runs = append(runs, toWorkflowRun(r))
+		}
+
+		if nextPage == 0 {
+			break
+		}
+		listOpts.Page = nextPage
+	}
+
+	return runs, nil
+}
+
+func toWorkflowRun(r *github.WorkflowRun) *WorkflowRun {
+	// run_started_at reflects the start of the latest attempt, fall back to
+	// created_at in case it is not populated.
+	startedAt := r.GetRunStartedAt().Time
+	if startedAt.IsZero() {
+		startedAt = r.GetCreatedAt().Time
+	}
+	return &WorkflowRun{
+		ID:         r.GetID(),
+		WorkflowID: r.GetWorkflowID(),
+		RunNumber:  r.GetRunNumber(),
+		RunAttempt: r.GetRunAttempt(),
+		Status:     r.GetStatus(),
+		URL:        r.GetHTMLURL(),
+		StartedAt:  startedAt,
+	}
+}
+
 // PullRequest is a GitHub pull request.
 type PullRequest struct {
 	ID     int64
@@ -837,6 +912,10 @@ func (g *GitHub) ListChangeRequestsByCommit(ctx context.Context, sha string, opt
 }
 
 func maybeRetryable(resp *github.Response, err error) error {
+	// A nil response indicates a transport level failure, which is retryable.
+	if resp == nil {
+		return retry.RetryableError(err)
+	}
 	if _, ok := ignoredStatusCodes[resp.StatusCode]; !ok {
 		return retry.RetryableError(err)
 	}

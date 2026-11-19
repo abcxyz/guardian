@@ -97,6 +97,16 @@ func (l *Local) ListJobs(ctx context.Context, runID int64) ([]*Job, error) {
 	return nil, nil
 }
 
+// GetWorkflowRun is a no-op because the local platform does not run GHA workflows or pipelines.
+func (l *Local) GetWorkflowRun(ctx context.Context, runID int64) (*WorkflowRun, error) {
+	return nil, nil
+}
+
+// ListWorkflowRuns is a no-op because the local platform does not run GHA workflows or pipelines.
+func (l *Local) ListWorkflowRuns(ctx context.Context, workflowID int64, status string) ([]*WorkflowRun, error) {
+	return nil, nil
+}
+
 // CreateReport is a no-op.
 func (l *Local) CreateReport(ctx context.Context, changeRequestID int, body string) error {
 	return nil
