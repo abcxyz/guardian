@@ -130,6 +130,7 @@ type WorkflowRun struct {
 	RunNumber  int
 	RunAttempt int
 	Status     string
+	HeadSHA    string
 	URL        string
 	// StartedAt is the time the current attempt of the run was started. For a
 	// re-run, this is the time the re-run was requested, not the time the

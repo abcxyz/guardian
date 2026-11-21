@@ -17,6 +17,9 @@ package workflows
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -339,6 +342,198 @@ func TestWaitForPriorRunsCommandProcess(t *testing.T) {
 	}
 }
 
+func TestWaitForPriorRunsCommandProcess_Entrypoints(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 9, 14, 16, 0, 0, 0, time.UTC)
+	const workflowID = int64(77)
+
+	current := &platform.WorkflowRun{ID: 300, WorkflowID: workflowID, RunNumber: 30, Status: "in_progress", HeadSHA: "sha300", URL: "url_300", StartedAt: base}
+	earlierA := &platform.WorkflowRun{ID: 100, WorkflowID: workflowID, RunNumber: 10, Status: "in_progress", HeadSHA: "shaA", URL: "url_100", StartedAt: base.Add(-3 * time.Minute)}
+	earlierB := &platform.WorkflowRun{ID: 200, WorkflowID: workflowID, RunNumber: 20, Status: "queued", HeadSHA: "shaB", URL: "url_200", StartedAt: base.Add(-2 * time.Minute)}
+	earlierUnknown := &platform.WorkflowRun{ID: 250, WorkflowID: workflowID, RunNumber: 25, Status: "in_progress", HeadSHA: "shaUnknown", URL: "url_250", StartedAt: base.Add(-1 * time.Minute)}
+	laterB := &platform.WorkflowRun{ID: 400, WorkflowID: workflowID, RunNumber: 40, Status: "queued", HeadSHA: "shaB2", URL: "url_400", StartedAt: base.Add(time.Minute)}
+
+	commitEntrypoints := map[string][]string{
+		"shaA":  {"terraform/a"},
+		"shaB":  {"terraform/b", "./terraform/shared/"},
+		"shaB2": {"terraform/b"},
+	}
+
+	byStatus := func(runs ...*platform.WorkflowRun) func(int, int64, string) ([]*platform.WorkflowRun, error) {
+		return func(_ int, _ int64, status string) ([]*platform.WorkflowRun, error) {
+			var out []*platform.WorkflowRun
+			for _, r := range runs {
+				if r.Status == status {
+					out = append(out, r)
+				}
+			}
+			return out, nil
+		}
+	}
+
+	cases := []struct {
+		name                 string
+		flagEntrypoints      string
+		listWorkflowRunsFunc func(call int, workflowID int64, status string) ([]*platform.WorkflowRun, error)
+		expSleeps            int
+		expStdout            []string
+		expLookups           map[string]int
+		err                  string
+	}{
+		{
+			name:                 "no_entrypoints_does_not_wait",
+			flagEntrypoints:      "[]",
+			listWorkflowRunsFunc: byStatus(current, earlierA),
+			expStdout:            []string{"No entrypoints to apply, not waiting for earlier runs"},
+			expLookups:           map[string]int{},
+		},
+		{
+			name:                 "disjoint_entrypoints_do_not_wait",
+			flagEntrypoints:      `["terraform/c"]`,
+			listWorkflowRunsFunc: byStatus(current, earlierA, earlierB, laterB),
+			expStdout:            []string{"No earlier active runs for the same entrypoints found, continuing"},
+			// laterB started after the current run, so it is never inspected.
+			expLookups: map[string]int{"shaA": 1, "shaB": 1},
+		},
+		{
+			name:            "waits_for_overlapping_run_only",
+			flagEntrypoints: `["terraform/b", "terraform/shared"]`,
+			listWorkflowRunsFunc: func(call int, workflowID int64, status string) ([]*platform.WorkflowRun, error) {
+				// earlierA (disjoint) is still running the whole time; earlierB
+				// (overlapping) completes after the first poll.
+				if call < 2 {
+					return byStatus(current, earlierA, earlierB)(call, workflowID, status)
+				}
+				return byStatus(current, earlierA)(call, workflowID, status)
+			},
+			expSleeps: 1,
+			expStdout: []string{
+				"Waiting for earlier run #20 (status: queued) to complete, it also applies terraform/b, terraform/shared: url_200",
+				"No earlier active runs for the same entrypoints found, continuing",
+			},
+			// Results are cached between polls.
+			expLookups: map[string]int{"shaA": 1, "shaB": 1},
+		},
+		{
+			name:            "waits_when_entrypoints_unknown",
+			flagEntrypoints: `["terraform/c"]`,
+			listWorkflowRunsFunc: func(call int, workflowID int64, status string) ([]*platform.WorkflowRun, error) {
+				if call < 1 {
+					return byStatus(current, earlierUnknown)(call, workflowID, status)
+				}
+				return byStatus(current)(call, workflowID, status)
+			},
+			expSleeps: 1,
+			expStdout: []string{
+				"Waiting for earlier run #25 (status: in_progress) to complete, failed to determine its entrypoints (bad revision shaUnknown~1): url_250",
+				"No earlier active runs for the same entrypoints found, continuing",
+			},
+			expLookups: map[string]int{"shaUnknown": 1},
+		},
+		{
+			name:            "invalid_entrypoints",
+			flagEntrypoints: `not-json`,
+			err:             "failed to parse entrypoints JSON",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := logging.WithLogger(t.Context(), logging.TestLogger(t))
+
+			platformClient := &platform.MockPlatform{
+				GetWorkflowRunResp:   current,
+				ListWorkflowRunsFunc: tc.listWorkflowRunsFunc,
+			}
+
+			var sleeps int
+			lookups := make(map[string]int)
+			c := &WaitForPriorRunsCommand{
+				platformConfig: platform.Config{
+					GitHub: github.Config{
+						GitHubRunID: 300,
+					},
+				},
+				flagEntrypoints:  tc.flagEntrypoints,
+				flagPollInterval: time.Second,
+				platformClient:   platformClient,
+				commitEntrypoints: func(ctx context.Context, sha string) ([]string, error) {
+					lookups[sha]++
+					v, ok := commitEntrypoints[sha]
+					if !ok {
+						return nil, fmt.Errorf("bad revision %s~1", sha)
+					}
+					return v, nil
+				},
+				sleep: func(ctx context.Context, d time.Duration) error {
+					sleeps++
+					return nil
+				},
+			}
+
+			_, stdout, _ := c.Pipe()
+
+			err := c.Process(ctx)
+			if diff := testutil.DiffErrString(err, tc.err); diff != "" {
+				t.Fatal(diff)
+			}
+			if tc.err != "" {
+				return
+			}
+
+			if got, want := sleeps, tc.expSleeps; got != want {
+				t.Errorf("expected %d sleeps, got %d", want, got)
+			}
+
+			if got, want := strings.TrimSpace(stdout.String()), strings.Join(tc.expStdout, "\n"); got != want {
+				t.Errorf("stdout mismatch, got:\n%s\nwant:\n%s", got, want)
+			}
+
+			if diff := cmp.Diff(tc.expLookups, lookups); diff != "" {
+				t.Errorf("entrypoint lookups diff (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestReadEntrypoints(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "entrypoints.json")
+	if err := os.WriteFile(file, []byte(`["terraform/a"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		value string
+		want  []string
+		err   string
+	}{
+		{name: "json", value: `["terraform/a", "terraform/b"]`, want: []string{"terraform/a", "terraform/b"}},
+		{name: "empty", value: `[]`, want: []string{}},
+		{name: "file", value: file, want: []string{"terraform/a"}},
+		{name: "invalid", value: `{`, err: "failed to parse entrypoints JSON"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := readEntrypoints(tc.value)
+			if diff := testutil.DiffErrString(err, tc.err); diff != "" {
+				t.Fatal(diff)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("entrypoints diff (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestRunBefore(t *testing.T) {
 	t.Parallel()
 
@@ -390,5 +585,73 @@ func TestRunBefore(t *testing.T) {
 				t.Errorf("runBefore() = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+//nolint:paralleltest // t.Chdir cannot be used in parallel tests.
+func TestWaitForPriorRunsCommand_DetectCommitEntrypoints(t *testing.T) {
+	ctx := logging.WithLogger(t.Context(), logging.TestLogger(t))
+
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{
+			"-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+		}, args...)...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	writeFile := func(path, content string) {
+		t.Helper()
+		full := filepath.Join(repo, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const backend = "terraform {\n  backend \"gcs\" {\n    bucket = \"my-bucket\"\n  }\n}\n"
+
+	runGit("init", "-q")
+	writeFile("terraform/a/main.tf", backend)
+	writeFile("terraform/b/main.tf", backend)
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "initial")
+
+	writeFile("terraform/a/resources.tf", "# change a\n")
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "change a")
+	shaA := runGit("rev-parse", "HEAD")
+
+	writeFile("terraform/b/resources.tf", "# change b\n")
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "change b")
+	shaB := runGit("rev-parse", "HEAD")
+
+	t.Chdir(repo)
+
+	c := &WaitForPriorRunsCommand{flagDir: "terraform"}
+
+	for sha, want := range map[string][]string{
+		shaA: {"terraform/a"},
+		shaB: {"terraform/b"},
+	} {
+		got, err := c.detectCommitEntrypoints(ctx, sha)
+		if err != nil {
+			t.Fatalf("detectCommitEntrypoints(%s) failed: %v", sha, err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("detectCommitEntrypoints(%s) diff (-want, +got):\n%s", sha, diff)
+		}
+	}
+
+	if _, err := c.detectCommitEntrypoints(ctx, "0000000000000000000000000000000000000000"); err == nil {
+		t.Errorf("expected error for unknown commit")
 	}
 }

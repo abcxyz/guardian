@@ -284,18 +284,26 @@ func (c *EntrypointsCommand) findEntrypointDirs(ctx context.Context, dir string)
 
 // detectChanges detects changed and removed entrypoints using git diff.
 func (c *EntrypointsCommand) detectEntrypointChanges(ctx context.Context, dir string) ([]string, error) {
+	return DetectChanges(ctx, c.newGitClient(ctx, dir), dir, c.flagSourceRef, c.flagDestRef, c.parsedFlagMaxDepth, !c.flagFailUnresolvableModules)
+}
+
+// DetectChanges returns the absolute paths of the entrypoints under dir that
+// are affected by the changes between sourceRef and destRef. Module usage is
+// resolved from the files currently checked out in dir.
+func DetectChanges(ctx context.Context, gitClient git.Git, dir, sourceRef, destRef string, maxDepth *int, skipUnresolvableModules bool) ([]string, error) {
 	logger := logging.FromContext(ctx)
-	logger.DebugContext(ctx, "detecting changed entrypoints")
+	logger.DebugContext(ctx, "detecting changed entrypoints",
+		"dir", dir,
+		"source_ref", sourceRef,
+		"dest_ref", destRef)
 
-	gitClient := c.newGitClient(ctx, dir)
-
-	diffDirs, err := gitClient.DiffDirsAbs(ctx, c.flagSourceRef, c.flagDestRef)
+	diffDirs, err := gitClient.DiffDirsAbs(ctx, sourceRef, destRef)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find git diff directories: %w", err)
 	}
 	logger.DebugContext(ctx, "git diff directories", "directories", diffDirs)
 
-	moduleUsageGraph, err := terraform.ModuleUsage(ctx, dir, c.parsedFlagMaxDepth, !c.flagFailUnresolvableModules)
+	moduleUsageGraph, err := terraform.ModuleUsage(ctx, dir, maxDepth, skipUnresolvableModules)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get module usage for %s: %w", dir, err)
 	}

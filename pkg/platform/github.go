@@ -867,6 +867,7 @@ func toWorkflowRun(r *github.WorkflowRun) *WorkflowRun {
 		RunNumber:  r.GetRunNumber(),
 		RunAttempt: r.GetRunAttempt(),
 		Status:     r.GetStatus(),
+		HeadSHA:    r.GetHeadSHA(),
 		URL:        r.GetHTMLURL(),
 		StartedAt:  startedAt,
 	}

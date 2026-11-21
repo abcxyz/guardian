@@ -22,12 +22,14 @@ on:
     branches:
       - 'main'
 
-# Only one apply should run at a time, in the order the commits were pushed.
+# Applies for the same entrypoint must run one at a time, in the order the
+# commits were pushed.
 #
 # Do not use a static concurrency group for this. GitHub keeps only one pending
 # run per concurrency group and cancels it when another run is queued, which
 # skips the apply for the cancelled commit. Instead, the wait job makes each
-# run wait for all earlier guardian_apply runs to complete.
+# run wait for earlier guardian_apply runs that change any of the same
+# entrypoints. Runs for unrelated entrypoints apply in parallel.
 
 env:
   GUARDIAN_VERSION: '1.0.0'
@@ -41,33 +43,7 @@ env:
   GUARDIAN_REPORT_THRESHOLD: '5'
 
 jobs:
-  wait:
-    runs-on: 'ubuntu-latest'
-
-    permissions:
-      actions: 'read'
-
-    steps:
-      - name: 'Setup Guardian'
-        uses: 'abcxyz/actions/.github/actions/setup-binary@d2e5bc11cbfe2831e7e3a237cb9a3203b3d3ec64' # ratchet:abcxyz/actions/.github/actions/setup-binary@main
-        with:
-          download_url: 'https://github.com/abcxyz/guardian/releases/download/v${{ env.GUARDIAN_VERSION }}/guardian_${{ env.GUARDIAN_VERSION }}_linux_amd64.tar.gz'
-          install_path: '${{ runner.temp }}/.guardian'
-          binary_subpath: 'guardian'
-          cache_key: '${{ runner.os }}_${{ runner.arch }}_guardian_${{ env.GUARDIAN_VERSION }}'
-          add_to_path: true
-
-      - name: 'Wait for earlier runs'
-        shell: 'bash'
-        env:
-          # used to read workflow runs (access to only this repo)
-          GUARDIAN_GITHUB_TOKEN: '${{ github.token }}'
-        run: |-
-          guardian workflows wait-for-prior-runs
-
   init:
-    needs:
-      - 'wait'
     runs-on: 'ubuntu-latest'
 
     permissions:
@@ -116,11 +92,47 @@ jobs:
             echo "threshold_exceeded=false" >> "${GITHUB_OUTPUT}"
           fi
 
+  wait:
+    if: |
+      needs.init.outputs.directories != '[]'
+    needs:
+      - 'init'
+    runs-on: 'ubuntu-latest'
+
+    permissions:
+      actions: 'read'
+      contents: 'read'
+
+    steps:
+      - name: 'Checkout'
+        uses: 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' # ratchet:actions/checkout@v4
+        with:
+          fetch-depth: 0 # required to detect the entrypoints of earlier commits
+
+      - name: 'Setup Guardian'
+        uses: 'abcxyz/actions/.github/actions/setup-binary@d2e5bc11cbfe2831e7e3a237cb9a3203b3d3ec64' # ratchet:abcxyz/actions/.github/actions/setup-binary@main
+        with:
+          download_url: 'https://github.com/abcxyz/guardian/releases/download/v${{ env.GUARDIAN_VERSION }}/guardian_${{ env.GUARDIAN_VERSION }}_linux_amd64.tar.gz'
+          install_path: '${{ runner.temp }}/.guardian'
+          binary_subpath: 'guardian'
+          cache_key: '${{ runner.os }}_${{ runner.arch }}_guardian_${{ env.GUARDIAN_VERSION }}'
+          add_to_path: true
+
+      - name: 'Wait for earlier runs of the same entrypoints'
+        shell: 'bash'
+        env:
+          # used to read workflow runs (access to only this repo)
+          GUARDIAN_GITHUB_TOKEN: '${{ github.token }}'
+          DIRECTORIES: '${{ needs.init.outputs.directories }}'
+        run: |-
+          guardian workflows wait-for-prior-runs -dir="." -entrypoints="${DIRECTORIES}"
+
   apply:
     if: |
       needs.init.outputs.directories != '[]'
     needs:
       - 'init'
+      - 'wait'
     runs-on: 'ubuntu-latest'
 
     permissions:

@@ -16,13 +16,21 @@ package workflows
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/abcxyz/guardian/internal/metricswrap"
+	"github.com/abcxyz/guardian/pkg/commands/entrypoints"
+	"github.com/abcxyz/guardian/pkg/git"
 	"github.com/abcxyz/guardian/pkg/platform"
+	"github.com/abcxyz/guardian/pkg/util"
 	"github.com/abcxyz/pkg/cli"
 	"github.com/abcxyz/pkg/logging"
 )
@@ -45,27 +53,53 @@ var activeWorkflowRunStatuses = []string{
 // before giving up.
 const maxConsecutiveErrors = 10
 
-// WaitForPriorRunsCommand blocks until every earlier, still active run of the
-// current workflow has completed.
+// WaitForPriorRunsCommand blocks until earlier, still active runs of the
+// current workflow have completed.
 //
 // GitHub Actions concurrency groups only hold a single pending run. When more
 // runs are queued, the pending run is cancelled and replaced by the newest
 // one. That is unsafe for Guardian apply, because every run applies the plan
 // for one specific commit. This command lets the apply workflow serialize its
 // runs in FIFO order without a concurrency group, so no run is dropped.
+//
+// When the entrypoints of the current run are given, the command only waits
+// for earlier runs that apply at least one of the same entrypoints, so runs
+// for unrelated entrypoints proceed in parallel.
 type WaitForPriorRunsCommand struct {
 	cli.BaseCommand
 
 	platformConfig platform.Config
 
+	flagDir          string
+	flagEntrypoints  string
 	flagPollInterval time.Duration
 	flagTimeout      time.Duration
 
 	platformClient platform.Platform
 
+	// commitEntrypoints returns the entrypoints changed by the commit with the
+	// given SHA, as paths relative to the working directory. It is overridden
+	// in tests.
+	commitEntrypoints func(ctx context.Context, sha string) ([]string, error)
+
 	// sleep waits for the given duration or until the context is done. It is
 	// overridden in tests.
 	sleep func(ctx context.Context, d time.Duration) error
+
+	// entrypointsCache caches the result of commitEntrypoints by commit SHA.
+	entrypointsCache map[string][]string
+}
+
+// priorRun is an earlier active run that the current run must wait for.
+type priorRun struct {
+	run *platform.WorkflowRun
+	// overlap is the set of entrypoints applied by both runs. It is empty when
+	// all earlier runs are waited for, or when the entrypoints of the earlier
+	// run could not be determined.
+	overlap []string
+	// unknownErr is set when the entrypoints of the earlier run could not be
+	// determined.
+	unknownErr error
 }
 
 func (c *WaitForPriorRunsCommand) Desc() string {
@@ -76,11 +110,16 @@ func (c *WaitForPriorRunsCommand) Help() string {
 	return `
 Usage: {{ COMMAND }} [options]
 
-	Wait until every earlier run of the current workflow that has not completed
-	yet (queued, waiting, in progress, etc.) finishes. Runs are ordered by the
-	time their current attempt started. Use this as the first job of a
-	workflow, instead of a static concurrency group, to run one at a time in
-	FIFO order without GitHub dropping pending runs.
+	Wait until earlier runs of the current workflow that have not completed yet
+	(queued, waiting, in progress, etc.) finish. Runs are ordered by the time
+	their current attempt started. Use this, instead of a static concurrency
+	group, to run one at a time in FIFO order without GitHub dropping pending
+	runs.
+
+	If -entrypoints is set, only earlier runs that change at least one of the
+	same entrypoints are waited for. The entrypoints of an earlier run are
+	detected from the changes in its commit, the same way the apply workflow
+	detects them, which requires the git history for that commit.
 
 	The token must have "actions: read" permission.
 `
@@ -92,6 +131,22 @@ func (c *WaitForPriorRunsCommand) Flags() *cli.FlagSet {
 	c.platformConfig.RegisterFlags(set)
 
 	f := set.NewSection("COMMAND OPTIONS")
+
+	f.StringVar(&cli.StringVar{
+		Name:    "entrypoints",
+		Target:  &c.flagEntrypoints,
+		Example: `["terraform/project1"]`,
+		Usage: "The entrypoints applied by the current run, as a JSON array string or a path to a file " +
+			"containing the JSON array. If set, only earlier runs with overlapping entrypoints are waited for. " +
+			"If not set, all earlier runs are waited for.",
+	})
+
+	f.StringVar(&cli.StringVar{
+		Name:    "dir",
+		Target:  &c.flagDir,
+		Example: "./terraform",
+		Usage:   "The root directory to search for entrypoint directories of earlier runs. Defaults to the current working directory. Only used with -entrypoints.",
+	})
 
 	f.DurationVar(&cli.DurationVar{
 		Name:    "poll-interval",
@@ -149,12 +204,32 @@ func (c *WaitForPriorRunsCommand) Run(ctx context.Context, args []string) error 
 }
 
 // Process waits until there are no earlier active runs of the current
-// workflow.
+// workflow that the current run must wait for.
 func (c *WaitForPriorRunsCommand) Process(ctx context.Context) error {
 	logger := logging.FromContext(ctx)
 
 	if c.sleep == nil {
 		c.sleep = sleepCtx
+	}
+	if c.commitEntrypoints == nil {
+		c.commitEntrypoints = c.detectCommitEntrypoints
+	}
+
+	// nil means wait for all earlier runs.
+	var mine map[string]struct{}
+	if c.flagEntrypoints != "" {
+		list, err := readEntrypoints(c.flagEntrypoints)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			c.Outf("No entrypoints to apply, not waiting for earlier runs")
+			return nil
+		}
+		mine = make(map[string]struct{}, len(list))
+		for _, e := range list {
+			mine[normalizeEntrypoint(e)] = struct{}{}
+		}
 	}
 
 	runID := c.platformConfig.GitHub.GitHubRunID
@@ -175,7 +250,8 @@ func (c *WaitForPriorRunsCommand) Process(ctx context.Context) error {
 		"workflow_id", current.WorkflowID,
 		"run_number", current.RunNumber,
 		"run_attempt", current.RunAttempt,
-		"started_at", current.StartedAt)
+		"started_at", current.StartedAt,
+		"entrypoints", sortedKeys(mine))
 
 	if c.flagTimeout > 0 {
 		var cancel context.CancelFunc
@@ -186,7 +262,7 @@ func (c *WaitForPriorRunsCommand) Process(ctx context.Context) error {
 	var consecutiveErrs int
 	var lastBlockerID int64
 	for {
-		blocker, err := c.findPriorActiveRun(ctx, current)
+		blocker, err := c.findPriorRun(ctx, current, mine)
 		switch {
 		case err != nil:
 			consecutiveErrs++
@@ -195,13 +271,17 @@ func (c *WaitForPriorRunsCommand) Process(ctx context.Context) error {
 			}
 			c.Errf("warning: failed to check for prior workflow runs (attempt %d of %d): %v", consecutiveErrs, maxConsecutiveErrors, err)
 		case blocker == nil:
-			c.Outf("No earlier active runs found, continuing")
+			if mine == nil {
+				c.Outf("No earlier active runs found, continuing")
+			} else {
+				c.Outf("No earlier active runs for the same entrypoints found, continuing")
+			}
 			return nil
 		default:
 			consecutiveErrs = 0
-			if blocker.ID != lastBlockerID {
-				c.Outf("Waiting for earlier run #%d (status: %s) to complete: %s", blocker.RunNumber, blocker.Status, blocker.URL)
-				lastBlockerID = blocker.ID
+			if blocker.run.ID != lastBlockerID {
+				c.Outf("%s", blocker.message())
+				lastBlockerID = blocker.run.ID
 			}
 		}
 
@@ -211,30 +291,160 @@ func (c *WaitForPriorRunsCommand) Process(ctx context.Context) error {
 	}
 }
 
-// findPriorActiveRun returns the earliest active run of the same workflow that
-// started before the current run, or nil when there is none. Querying stops at
-// the first status that has a blocking run.
-func (c *WaitForPriorRunsCommand) findPriorActiveRun(ctx context.Context, current *platform.WorkflowRun) (*platform.WorkflowRun, error) {
+func (p *priorRun) message() string {
+	r := p.run
+	switch {
+	case p.unknownErr != nil:
+		return fmt.Sprintf("Waiting for earlier run #%d (status: %s) to complete, failed to determine its entrypoints (%v): %s",
+			r.RunNumber, r.Status, p.unknownErr, r.URL)
+	case len(p.overlap) > 0:
+		return fmt.Sprintf("Waiting for earlier run #%d (status: %s) to complete, it also applies %s: %s",
+			r.RunNumber, r.Status, strings.Join(p.overlap, ", "), r.URL)
+	default:
+		return fmt.Sprintf("Waiting for earlier run #%d (status: %s) to complete: %s", r.RunNumber, r.Status, r.URL)
+	}
+}
+
+// findPriorRun returns the earliest active run of the same workflow that
+// started before the current run and that the current run must wait for, or
+// nil when there is none. When mine is nil every earlier run must be waited
+// for, otherwise only runs that apply at least one of the same entrypoints.
+// Querying stops at the first status that has a blocking run.
+func (c *WaitForPriorRunsCommand) findPriorRun(ctx context.Context, current *platform.WorkflowRun, mine map[string]struct{}) (*priorRun, error) {
 	for _, status := range activeWorkflowRunStatuses {
 		runs, err := c.platformClient.ListWorkflowRuns(ctx, current.WorkflowID, status)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list %s runs for workflow [%d]: %w", status, current.WorkflowID, err)
 		}
 
-		var earliest *platform.WorkflowRun
+		earlier := make([]*platform.WorkflowRun, 0, len(runs))
 		for _, r := range runs {
-			if r.ID == current.ID || !runBefore(r, current) {
-				continue
-			}
-			if earliest == nil || runBefore(r, earliest) {
-				earliest = r
+			if r.ID != current.ID && runBefore(r, current) {
+				earlier = append(earlier, r)
 			}
 		}
-		if earliest != nil {
-			return earliest, nil
+		slices.SortFunc(earlier, func(a, b *platform.WorkflowRun) int {
+			if runBefore(a, b) {
+				return -1
+			}
+			return 1
+		})
+
+		for _, r := range earlier {
+			if mine == nil {
+				return &priorRun{run: r}, nil
+			}
+
+			theirs, err := c.cachedCommitEntrypoints(ctx, r.HeadSHA)
+			if err != nil {
+				// Be conservative: if we cannot tell which entrypoints the
+				// earlier run applies, wait for it.
+				return &priorRun{run: r, unknownErr: err}, nil
+			}
+
+			var overlap []string
+			for _, e := range theirs {
+				if _, ok := mine[normalizeEntrypoint(e)]; ok {
+					overlap = append(overlap, normalizeEntrypoint(e))
+				}
+			}
+			if len(overlap) > 0 {
+				slices.Sort(overlap)
+				return &priorRun{run: r, overlap: slices.Compact(overlap)}, nil
+			}
 		}
 	}
 	return nil, nil
+}
+
+// cachedCommitEntrypoints returns the entrypoints changed by a commit, caching
+// successful results since they do not change between polls.
+func (c *WaitForPriorRunsCommand) cachedCommitEntrypoints(ctx context.Context, sha string) ([]string, error) {
+	if sha == "" {
+		return nil, fmt.Errorf("workflow run has no head sha")
+	}
+	if v, ok := c.entrypointsCache[sha]; ok {
+		return v, nil
+	}
+
+	v, err := c.commitEntrypoints(ctx, sha)
+	if err != nil {
+		return nil, err
+	}
+
+	if c.entrypointsCache == nil {
+		c.entrypointsCache = make(map[string][]string)
+	}
+	c.entrypointsCache[sha] = v
+	return v, nil
+}
+
+// detectCommitEntrypoints detects the entrypoints changed by a commit the same
+// way the apply workflow does (diffing the commit against its parent), and
+// returns them relative to the working directory.
+func (c *WaitForPriorRunsCommand) detectCommitEntrypoints(ctx context.Context, sha string) ([]string, error) {
+	cwd, err := c.WorkingDir()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get current working directory: %w", err)
+	}
+
+	dir := c.flagDir
+	if dir == "" {
+		dir = cwd
+	}
+	dirAbs, err := util.PathEvalAbs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find absolute path for directory: %w", err)
+	}
+
+	abs, err := entrypoints.DetectChanges(ctx, git.NewGitClient(dirAbs), dirAbs, sha+"~1", sha, nil, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to detect entrypoints for commit %s: %w", sha, err)
+	}
+
+	out := make([]string, 0, len(abs))
+	for _, d := range abs {
+		childPath, err := util.ChildPath(cwd, d)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get child path for [%s]: %w", d, err)
+		}
+		out = append(out, childPath)
+	}
+	return out, nil
+}
+
+// readEntrypoints parses a JSON array of entrypoints, given either directly or
+// as a path to a file containing it.
+func readEntrypoints(value string) ([]string, error) {
+	data := []byte(value)
+	if _, err := os.Stat(value); err == nil {
+		data, err = os.ReadFile(value)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read entrypoints file [%s]: %w", value, err)
+		}
+	}
+
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, fmt.Errorf("failed to parse entrypoints JSON: %w", err)
+	}
+	return list, nil
+}
+
+func normalizeEntrypoint(e string) string {
+	return filepath.ToSlash(filepath.Clean(e))
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	if m == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // runBefore reports whether run a is ordered before run b. Runs are ordered by

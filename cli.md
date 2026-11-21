@@ -14,7 +14,7 @@ Supported commands:
 | workflows                   | [plan-status-comment](#workflows-plan-status-comment)           | `pull-requests: write`                                            | Add Guardian plan comment to a pull request                   |
 |                             | [remove-guardian-comments](#workflows-remove-guardian-comments) | `contents: read`<br> `pull-requests: write`                       | Remove previous Guardian comments from a pull request         |
 |                             | [report](#workflows-report)                                     | `actions: read`<br> `pull-requests: write`                        | Aggregate Guardian plan/apply status into a single PR comment |
-|                             | [wait-for-prior-runs](#workflows-wait-for-prior-runs)           | `actions: read`                                                   | Wait for earlier runs of the current workflow to complete     |
+|                             | [wait-for-prior-runs](#workflows-wait-for-prior-runs)           | `actions: read`<br> `contents: read`                              | Wait for earlier runs of the current workflow to complete     |
 | policy                      | fetch-data                                                      | See [Policy fetch-data command](#policy-fetch-data)               | Fetch data used for policy evaluation   |
 |                             | enforce                                                         | See [Policy enforce command](#policy-fetch-data)                  | Enforce a set of Guardian policies      |
 
@@ -598,17 +598,24 @@ Also supports [Platform Options](#platform-options), [GitHub Options](#github-op
 
 ## Workflows wait-for-prior-runs
 
-Wait until every earlier run of the current GitHub Actions workflow that has
-not completed yet (`in_progress`, `queued`, `waiting`, `pending` or
-`requested`) finishes. Runs are ordered by the time their current attempt
-started, so a re-run waits for the runs that were already active when it was
-started.
+Wait until earlier runs of the current GitHub Actions workflow that have not
+completed yet (`in_progress`, `queued`, `waiting`, `pending` or `requested`)
+finish. Runs are ordered by the time their current attempt started, so a
+re-run waits for the runs that were already active when it was started.
 
-The `guardian-apply.yml` workflow uses this as its first job instead of a
-static `concurrency` group. A concurrency group holds at most one pending run
-and cancels it when another run is queued, which skips the apply for the
-cancelled commit. Waiting with this command keeps applies running one at a
-time and in order, without dropping any.
+If `-entrypoints` is set, only earlier runs that change at least one of the
+same entrypoints are waited for, and runs for unrelated entrypoints proceed in
+parallel. The entrypoints of an earlier run are detected from the changes in
+its commit (the commit diffed against its parent, using the module usage of the
+current checkout), the same way `guardian-apply.yml` detects them. This
+requires the git history of those commits (e.g. `fetch-depth: 0`). If the
+entrypoints of an earlier run cannot be determined, it is waited for.
+
+The `guardian-apply.yml` workflow uses this, after detecting its entrypoints,
+instead of a static `concurrency` group. A concurrency group holds at most one
+pending run and cancels it when another run is queued, which skips the apply
+for the cancelled commit. Waiting with this command keeps applies for the same
+entrypoint running one at a time and in order, without dropping any.
 
 Usage: guardian workflows wait-for-prior-runs [options]
 
@@ -621,6 +628,14 @@ Usage: guardian workflows wait-for-prior-runs [options]
 
 Also supports [Platform Options](#platform-options), [GitHub Options](#github-options) and [Retry Options](#retry-options).
 
+* **-entrypoints='["terraform/project1"]'** - The entrypoints applied by the
+  current run, as a JSON array string or a path to a file containing the JSON
+  array. If set, only earlier runs with overlapping entrypoints are waited for.
+  An empty array returns immediately. If not set, all earlier runs are waited
+  for.
+* **-dir="./terraform"** - The root directory to search for entrypoint
+  directories of earlier runs. Defaults to the current working directory. Only
+  used with `-entrypoints`.
 * **-poll-interval="30s"** - How often to check whether earlier runs have
   completed. The default value is "30s".
 * **-timeout="5h"** - The maximum time to wait for earlier runs. The command
