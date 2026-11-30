@@ -71,6 +71,12 @@ var (
 		Member:       "serviceAccount:my-service-account@my-project.iam.gserviceaccount.com",
 		Role:         "roles/compute.admin",
 	}
+	projectCloudServicesMIGAgent = &assetinventory.AssetIAM{
+		ResourceID:   "1231232222",
+		ResourceType: "Project",
+		Member:       "serviceAccount:1231232222@cloudservices.gserviceaccount.com",
+		Role:         "roles/compute.instanceGroupManagerServiceAgent",
+	}
 )
 
 func TestDrift_DetectDrift(t *testing.T) {
@@ -183,6 +189,21 @@ func TestDrift_DetectDrift(t *testing.T) {
 					"/organizations/1231231/roles/browser/serviceAccount:my-service-account@my-project.iam.gserviceaccount.com": orgSABrowser,
 					"/organizations/1231231/roles/browser/user:dcreey@google.com":                                               orgUserBrowser,
 				},
+				MissingTerraformChanges: map[string]*TerraformStateIAMSource{},
+			},
+		},
+		{
+			name: "ignores_default_cloudservices_mig_agent",
+			assetInventoryClient: &assetinventory.MockAssetInventoryClient{
+				IAMData: []*assetinventory.AssetIAM{
+					projectCloudServicesMIGAgent,
+				},
+				AssetFolderData:  []*assetinventory.HierarchyNode{folder},
+				AssetProjectData: []*assetinventory.HierarchyNode{project},
+				BucketsData:      []string{bucket},
+			},
+			want: &IAMDrift{
+				ClickOpsChanges:         map[string]*assetinventory.AssetIAM{},
 				MissingTerraformChanges: map[string]*TerraformStateIAMSource{},
 			},
 		},

@@ -71,6 +71,7 @@ var defaultURIFilterPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`cloudscheduler\.serviceAgent\/serviceAccount:service-(?:\d*)@gcp-sa-cloudscheduler\.iam\.gserviceaccount\.com`),
 	regexp.MustCompile(`cloudtpu\.serviceAgent\/serviceAccount:service-(?:\d*)@gcp-sa-tpu\.iam\.gserviceaccount\.com`),
 	regexp.MustCompile(`composer\.serviceAgent\/serviceAccount:service-(?:\d*)@cloudcomposer-accounts\.iam\.gserviceaccount\.com`),
+	regexp.MustCompile(`compute\.instanceGroupManagerServiceAgent\/serviceAccount:(?:\d*)@cloudservices\.gserviceaccount\.com`),
 	regexp.MustCompile(`compute\.networkViewer\/serviceAccount:(?:\d*)-compute@developer\.gserviceaccount\.com`),
 	regexp.MustCompile(`compute\.serviceAgent\/serviceAccount:service-(?:\d*)@compute-system\.iam\.gserviceaccount\.com`),
 	regexp.MustCompile(`connectors\.serviceAgent\/serviceAccount:service-(?:\d*)@gcp-sa-connectors\.iam\.gserviceaccount\.com`),
