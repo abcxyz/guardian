@@ -156,7 +156,7 @@ jobs:
           inputs.command == 'output'
         shell: 'bash'
         run: |-
-          guardian run -dir="${DIRECTORY}" -- output
+          guardian run -dir="${DIRECTORY}" -allowed-provider-sources="${GUARDIAN_ALLOWED_PROVIDER_SOURCES}" -allowed-provisioner-sources="${GUARDIAN_ALLOWED_PROVISIONER_SOURCES}" -allowed-backend-attributes="${GUARDIAN_ALLOWED_BACKEND_ATTRIBUTES}" -- output
 
       - name: 'Guardian Plan'
         if: |
